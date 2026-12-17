@@ -24,11 +24,11 @@ struct Subcommand {
 const SUBCOMMANDS: &[Subcommand] = &[
     Subcommand {
         name: "mcp",
-        arguments: "[--listen ADDR:PORT [--allowed-host NAME]...]",
+        arguments: "[--screenshot-only | --tools NAME[,NAME]...] [--listen ADDR:PORT [--allowed-host NAME]...]",
         required: 0,
         allowed: 0,
         summary: "Serve the MCP tools over stdio, or over HTTP with --listen.",
-        details: "Reads MCP JSON-RPC requests on stdin and writes responses on stdout until stdin closes. MCP hosts start this command. With --listen ADDR:PORT it serves streamable HTTP at /mcp instead, and requires a bearer token from the file named by COMPUTER_USE_LINUX_MCP_TOKEN_FILE or from COMPUTER_USE_LINUX_MCP_TOKEN. The port is plain HTTP: bind loopback or a private address; a non-loopback bind needs each hostname clients use as --allowed-host NAME. It refuses to start while COMPUTER_USE_LINUX_ENABLE_SHELL=1.",
+        details: "Reads MCP JSON-RPC requests on stdin and writes responses on stdout until stdin closes. MCP hosts start this command. Pass --screenshot-only to expose only read-only screenshot and window-query tools (screenshot, list_windows, focused_window), or --tools NAME[,NAME]... (or COMPUTER_USE_LINUX_ALLOWED_TOOLS) to expose an explicit subset of MCP tools. With --listen ADDR:PORT it serves streamable HTTP at /mcp instead, and requires a bearer token from the file named by COMPUTER_USE_LINUX_MCP_TOKEN_FILE or from COMPUTER_USE_LINUX_MCP_TOKEN. The port is plain HTTP: bind loopback or a private address; a non-loopback bind needs each hostname clients use as --allowed-host NAME. It refuses to start while COMPUTER_USE_LINUX_ENABLE_SHELL=1.",
         hidden: false,
     },
     Subcommand {
@@ -123,9 +123,14 @@ const SUBCOMMANDS: &[Subcommand] = &[
     },
 ];
 
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct McpCliOptions {
+    allowed_tools: Option<std::collections::BTreeSet<String>>,
+}
+
 enum Invocation {
     Help(Option<&'static Subcommand>),
-    Run(&'static Subcommand, Vec<String>),
+    Run(&'static Subcommand, Vec<String>, McpCliOptions),
 }
 
 struct UsageError {
@@ -178,10 +183,43 @@ fn parse_invocation(arguments: &[String]) -> Result<Invocation, UsageError> {
         message,
         subcommand: Some(subcommand),
     };
-    // `mcp --listen ADDR:PORT` and `--allowed-host NAME` are the only options that take a value.
+    // `mcp` options: `--listen ADDR:PORT`, `--allowed-host NAME`, `--screenshot-only`, `--tools LIST`.
     let mut listen = None;
     let mut allowed_hosts = Vec::new();
+    let mut mcp_options = McpCliOptions::default();
     if subcommand.name == "mcp" {
+        let mut screenshot_only = false;
+        let mut tools_spec: Option<String> = None;
+        if let Some(at) = rest[..options_end]
+            .iter()
+            .position(|argument| argument == "--screenshot-only")
+        {
+            screenshot_only = true;
+            rest.remove(at);
+            options_end -= 1;
+        }
+        if let Some(at) = rest[..options_end]
+            .iter()
+            .position(|argument| argument == "--tools")
+        {
+            if at + 1 >= options_end {
+                return Err(error("'--tools' needs NAME[,NAME]...".to_string()));
+            }
+            tools_spec = Some(rest.remove(at + 1));
+            rest.remove(at);
+            options_end -= 2;
+        }
+        if screenshot_only && tools_spec.is_some() {
+            return Err(error(
+                "'--screenshot-only' and '--tools' cannot be combined".to_string(),
+            ));
+        }
+        if screenshot_only {
+            mcp_options.allowed_tools = Some(server::screenshot_only_tools());
+        } else if let Some(spec) = tools_spec {
+            let parsed = server::parse_allowed_tools_spec(&spec).map_err(error)?;
+            mcp_options.allowed_tools = Some(parsed);
+        }
         if let Some(at) = rest[..options_end]
             .iter()
             .position(|argument| argument == "--listen")
@@ -245,7 +283,7 @@ fn parse_invocation(arguments: &[String]) -> Result<Invocation, UsageError> {
     // After the count check, so a bare address without --listen stays an error.
     positionals.extend(listen);
     positionals.extend(allowed_hosts);
-    Ok(Invocation::Run(subcommand, positionals))
+    Ok(Invocation::Run(subcommand, positionals, mcp_options))
 }
 
 fn usage_line(subcommand: &Subcommand) -> String {
@@ -323,12 +361,14 @@ pub(crate) async fn run_from_env() -> Result<()> {
             std::process::exit(USAGE_EXIT);
         }
     };
-    let (subcommand, positionals) = match invocation {
+    let (subcommand, positionals, mcp_options) = match invocation {
         Invocation::Help(subcommand) => {
             print!("{}", help_text(subcommand));
             return Ok(());
         }
-        Invocation::Run(subcommand, positionals) => (subcommand, positionals),
+        Invocation::Run(subcommand, positionals, mcp_options) => {
+            (subcommand, positionals, mcp_options)
+        }
     };
     // Before any thread or child exists, so removing the token variables is sound.
     let listen = if subcommand.name == "mcp" {
@@ -343,7 +383,7 @@ pub(crate) async fn run_from_env() -> Result<()> {
     }
 
     match subcommand.name {
-        "mcp" => server::serve_mcp(listen).await,
+        "mcp" => server::serve_mcp(listen, mcp_options.allowed_tools).await,
         "guard-accessibility" => crate::accessibility_guard::run().await,
         "doctor" => {
             let report = diagnostics::doctor_report();
@@ -515,7 +555,7 @@ mod tests {
         match parse_invocation(&arguments) {
             Ok(Invocation::Help(None)) => "help".to_string(),
             Ok(Invocation::Help(Some(subcommand))) => format!("help {}", subcommand.name),
-            Ok(Invocation::Run(subcommand, positionals)) => {
+            Ok(Invocation::Run(subcommand, positionals, _)) => {
                 format!("run {} {positionals:?}", subcommand.name)
             }
             Err(error) => format!("error: {}", error.message),
@@ -591,6 +631,45 @@ mod tests {
             parse(&["mcp", "--listen", "127.0.0.1:5200", "--allowed-host"]),
             "error: '--allowed-host' needs NAME"
         );
+    }
+
+    #[test]
+    fn mcp_tool_filter_flags_validate_and_populate_allowlist() {
+        let args: Vec<String> = ["mcp", "--screenshot-only"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        match parse_invocation(&args) {
+            Ok(Invocation::Run(sub, positionals, opts)) => {
+                assert_eq!(sub.name, "mcp");
+                assert!(positionals.is_empty());
+                let names: Vec<String> = opts.allowed_tools.unwrap().into_iter().collect();
+                assert_eq!(names, vec!["focused_window", "list_windows", "screenshot"]);
+            }
+            _ => panic!("expected Run invocation for --screenshot-only"),
+        }
+
+        let args: Vec<String> = ["mcp", "--tools", "screenshot"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        match parse_invocation(&args) {
+            Ok(Invocation::Run(_, _, opts)) => {
+                let names: Vec<String> = opts.allowed_tools.unwrap().into_iter().collect();
+                assert_eq!(names, vec!["screenshot"]);
+            }
+            _ => panic!("expected Run invocation for --tools screenshot"),
+        }
+
+        assert_eq!(
+            parse(&["mcp", "--tools"]),
+            "error: '--tools' needs NAME[,NAME]..."
+        );
+        assert_eq!(
+            parse(&["mcp", "--screenshot-only", "--tools", "screenshot"]),
+            "error: '--screenshot-only' and '--tools' cannot be combined"
+        );
+        assert!(parse(&["mcp", "--tools", "not_a_real_tool"]).starts_with("error: unknown MCP tool 'not_a_real_tool'"));
     }
 
     #[test]

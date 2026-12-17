@@ -329,6 +329,10 @@ pub struct ComputerUseLinux {
     http_transport: bool,
     /// Persistent JS REPL worker for scripted desktop automation. Opt-in host code execution, like run_shell.
     repl: Arc<crate::repl::ReplSession>,
+    /// Optional explicit allowlist of MCP tool names (from `--screenshot-only`, `--tools`,
+    /// or `COMPUTER_USE_LINUX_ALLOWED_TOOLS`). When `Some`, both `tools/list` and `tools/call`
+    /// only expose tools in this set.
+    allowed_tools: Option<Arc<std::collections::BTreeSet<String>>>,
 }
 
 /// The monitor layout of the cached capture. `generation` counts captures,
@@ -407,7 +411,60 @@ fn sanitize_unsigned_integer_formats(value: &mut serde_json::Value) {
     }
 }
 
+pub(crate) const ALLOWED_TOOLS_ENV: &str = "COMPUTER_USE_LINUX_ALLOWED_TOOLS";
+pub(crate) const SCREENSHOT_ONLY_TOOLS: &[&str] =
+    &["screenshot", "list_windows", "focused_window"];
+
+pub(crate) fn known_mcp_tool_names() -> std::collections::BTreeSet<String> {
+    ComputerUseLinux::tool_router()
+        .map
+        .keys()
+        .map(|name| name.to_string())
+        .collect()
+}
+
+pub(crate) fn screenshot_only_tools() -> std::collections::BTreeSet<String> {
+    SCREENSHOT_ONLY_TOOLS
+        .iter()
+        .map(|name| (*name).to_string())
+        .collect()
+}
+
+pub(crate) fn parse_allowed_tools_spec(
+    spec: &str,
+) -> std::result::Result<std::collections::BTreeSet<String>, String> {
+    let known = known_mcp_tool_names();
+    let mut allowed = std::collections::BTreeSet::new();
+    for raw in spec.split(',') {
+        let name = raw.trim();
+        if name.is_empty() {
+            continue;
+        }
+        if !known.contains(name) {
+            let valid = known.into_iter().collect::<Vec<_>>().join(", ");
+            return Err(format!("unknown MCP tool '{name}' (valid tools: {valid})"));
+        }
+        allowed.insert(name.to_string());
+    }
+    if allowed.is_empty() {
+        return Err("tool allowlist cannot be empty".to_string());
+    }
+    Ok(allowed)
+}
+
 impl ComputerUseLinux {
+    fn effective_allowed_tools(&self) -> Option<std::collections::BTreeSet<String>> {
+        if let Some(allowed) = &self.allowed_tools {
+            return Some((**allowed).clone());
+        }
+        let raw = env::var(ALLOWED_TOOLS_ENV).ok()?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        parse_allowed_tools_spec(trimmed).ok()
+    }
+
     fn mcp_tool_router(&self) -> rmcp::handler::server::router::tool::ToolRouter<Self> {
         self.router_with_options(
             env::var(COMPLETION_ENABLE_ENV).as_deref() == Ok("1"),
@@ -456,6 +513,11 @@ impl ComputerUseLinux {
                 router.map.remove("js");
                 router.map.remove("js_reset");
             }
+        }
+        if let Some(allowed) = self.effective_allowed_tools() {
+            router
+                .map
+                .retain(|name, _| allowed.contains(name.as_ref()));
         }
         for route in router.map.values_mut() {
             let input_schema = Arc::make_mut(&mut route.attr.input_schema);
@@ -4816,7 +4878,12 @@ const REPL_ONLY_SERVER_INSTRUCTIONS: &str = "Control Linux desktop apps through 
 #[tool_handler(router = self.mcp_tool_router())]
 impl ServerHandler for ComputerUseLinux {
     fn get_info(&self) -> rmcp::model::ServerConfig {
-        let instructions = if crate::repl::repl_only_enabled(self.http_transport) {
+        let instructions = if let Some(allowed) = self.effective_allowed_tools() {
+            let names = allowed.iter().cloned().collect::<Vec<_>>().join(", ");
+            format!(
+                "Filtered MCP toolset active. Only these tools are exposed: {names}. Use `list_windows` or `focused_window` (if enabled) to inspect windows, and `screenshot` (with optional `monitor` or window targeting) to capture the screen."
+            )
+        } else if crate::repl::repl_only_enabled(self.http_transport) {
             REPL_ONLY_SERVER_INSTRUCTIONS.to_string()
         } else if crate::repl::repl_enabled_for_transport(self.http_transport) {
             format!(
@@ -5184,8 +5251,23 @@ async fn execute_shell(params: RunShellParams) -> RunShellOutput {
     }
 }
 
-pub async fn serve_mcp(listen: Option<crate::http_listen::ListenConfig>) -> Result<()> {
+pub async fn serve_mcp(
+    listen: Option<crate::http_listen::ListenConfig>,
+    allowed_tools: Option<std::collections::BTreeSet<String>>,
+) -> Result<()> {
+    let resolved_allowed = match allowed_tools {
+        Some(set) => Some(Arc::new(set)),
+        None => match env::var(ALLOWED_TOOLS_ENV) {
+            Ok(raw) if !raw.trim().is_empty() => {
+                let parsed = parse_allowed_tools_spec(raw.trim())
+                    .map_err(|message| anyhow::anyhow!("invalid {ALLOWED_TOOLS_ENV}: {message}"))?;
+                Some(Arc::new(parsed))
+            }
+            _ => None,
+        },
+    };
     let mut server = ComputerUseLinux::default();
+    server.allowed_tools = resolved_allowed;
     let tree_spiller = Arc::clone(&server.tree_spiller);
     tree_spiller.sweep();
     if let Some(config) = listen {
